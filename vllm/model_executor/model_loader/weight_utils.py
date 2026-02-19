@@ -580,14 +580,30 @@ def download_safetensors_index_file_from_hf(
             logger.info("No %s found in remote.", index_file)
 
 
-# For models like Mistral-7B-v0.3, there are both sharded
-# safetensors files and a consolidated safetensors file.
-# Passing both of these to the weight loader functionality breaks.
-# So, we use the index_file to
-# look up which safetensors files should be used.
 def filter_duplicate_safetensors_files(
     hf_weights_files: list[str], hf_folder: str, index_file: str
 ) -> list[str]:
+    """Filter out duplicate safetensors files after verification of checkpoint
+    completeness.
+
+    For models like Mistral-7B-Instruct-v0.3, there are both sharded safetensors
+    files and a consolidated safetensors file. Using both breaks, so we use the
+    index file to determine which files should be used.
+
+    Additionally, this function verifies that all checkpoint files referenced in
+    the index are present, preventing silent failures from incomplete checkpoints.
+
+    Args:
+        hf_weights_files: List of weight files found on disk
+        hf_folder: Directory containing the model weights
+        index_file: Name of the index file (e.g., 'model.safetensors.index.json')
+
+    Returns:
+        Filtered list of weight files to use
+
+    Raises:
+        RuntimeError: If the index file exists but some referenced files are missing
+    """
     # model.safetensors.index.json is a mapping from keys in the
     # torch state_dict to safetensors file holding that weight.
     index_file_name = os.path.join(hf_folder, index_file)
@@ -598,9 +614,26 @@ def filter_duplicate_safetensors_files(
     # to identify weights that we should use.
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
+
+    # Get unique set of expected shard files from the index.
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+
+    # Verify checkpoint completeness: check that all expected files are present
+    # Critical for quantized models where validation of parameter matching is
+    # disabled, but also provides early detection for all models.
+    actual_files = set(hf_weights_files)
+    missing_files = weight_files_in_index - actual_files
+    if missing_files:
+        missing_basenames = [os.path.basename(f) for f in sorted(missing_files)]
+        raise RuntimeError(
+            f"Incomplete checkpoint detected: The index file '{index_file}' "
+            f"references {len(weight_files_in_index)} shard file(s), but "
+            f"{len(missing_files)} file(s) are missing: {missing_basenames}. "
+            f"Ensure all checkpoint files are present in '{hf_folder}'."
+        )
+
     # Filter out any fields that are not found in the index file.
     hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
     return hf_weights_files
